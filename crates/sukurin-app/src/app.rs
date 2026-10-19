@@ -307,7 +307,7 @@ fn portal_capture(mode: Mode, cursor: sukurin_core::PointPx, started: Instant, c
             Ok(None) => "GNOME returned no screenshot".to_string(),
             Err(e) => format!("{e:#}"),
         };
-        log::warn!("silent screenshot refused ({refused}); using GNOME's picker");
+        log::warn!("silent screenshot refused ({refused}) while running in {}; using GNOME's picker", crate::identity::current_unit());
         cx.update(|cx| permission_hint(&display, cx));
         let picked = cx.background_executor().spawn(portal::screenshot(true)).await;
         cx.update(|cx| {

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, anyhow};
 use ashpd::zbus;
 use ashpd::zbus::zvariant::Value;
 
-const APP: &str = "sukurin";
+pub const APP: &str = "sukurin";
 
 /// Makes this process the app `sukurin` in the eyes of the portal, unless it
 /// already is. Returns the scope it now runs in.
@@ -20,7 +20,25 @@ pub fn adopt() -> Result<String> {
     }
     let name = format!("app-{APP}-{}.scope", std::process::id());
     smol::block_on(start_scope(&name)).with_context(|| format!("moving into {name}"))?;
-    Ok(name)
+    // StartTransientUnit only queues the job that moves this process. The
+    // portal names an app once per connection, at first contact, so Sukurin
+    // must be in its scope before anything talks to the portal.
+    for _ in 0..200 {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").context("reading /proc/self/cgroup")?;
+        if let Some(scope) = own_scope(&cgroup) {
+            return Ok(scope.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(anyhow!("systemd accepted {name} but the process is still in {}", current_unit()))
+}
+
+/// The systemd unit this process runs in right now, for diagnostics.
+pub fn current_unit() -> String {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::")).map(|p| p.trim().rsplit('/').next().unwrap_or("").to_string()))
+        .unwrap_or_else(|| "an unknown unit".into())
 }
 
 /// The scope of the cgroup listing when it is already Sukurin's own, however
