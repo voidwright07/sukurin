@@ -401,12 +401,14 @@ impl Onboarding {
     }
 
     fn ready_step(&self, cx: &mut Context<Self>) -> Div {
-        let body = self.ready_body(cx);
+        let step = div().flex().flex_col().gap(px(28.));
+        // On GNOME Wayland the shortcuts never fire, so the screenshot
+        // permission, the step that makes captures work there, comes first.
         #[cfg(target_os = "linux")]
-        let body = body.when(crate::capture::wayland(), |d| {
+        let step = step.when(crate::capture::wayland(), |d| {
             d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, _, cx| this.ask_grant(cx))))
         });
-        body
+        step.child(self.ready_body(cx))
     }
 
     fn ready_body(&self, cx: &mut Context<Self>) -> Div {
@@ -508,7 +510,7 @@ impl Render for Onboarding {
             .child(div().flex().gap(px(6.)).children(STEPS.map(|s| {
                 div().size(px(6.)).rounded_full().bg(if s == self.step { T.accent } else { T.line2 })
             })))
-            .child(div().flex_1().flex().flex_col().child(body))
+            .child(div().id("onboarding-body").flex_1().overflow_y_scroll().flex().flex_col().child(body))
             .child(
                 div()
                     .flex()

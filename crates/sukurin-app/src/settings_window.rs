@@ -230,8 +230,16 @@ impl Render for SettingsWindow {
             .font_family(UI_FONT)
             .text_size(px(13.))
             .text_color(T.text)
+            .overflow_y_scroll()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev, _, cx| this.key_down(ev, cx)))
+            .on_key_down(cx.listener(|this, ev, _, cx| this.key_down(ev, cx)));
+        // On GNOME Wayland the shortcuts below never fire, so the screenshot
+        // permission, the step that makes captures work there, comes first.
+        #[cfg(target_os = "linux")]
+        let root = root.when(crate::capture::wayland(), |d| {
+            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, _, cx| this.ask_grant(cx))))
+        });
+        let root = root
             .child(
                 div()
                     .flex()
@@ -263,10 +271,6 @@ impl Render for SettingsWindow {
                 )
             })
             .when(self.released, |d| d.child(div().text_size(px(12.)).text_color(T.text2).child(system_keys::SIGN_OUT_HINT)));
-        #[cfg(target_os = "linux")]
-        let root = root.when(crate::capture::wayland(), |d| {
-            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, _, cx| this.ask_grant(cx))))
-        });
         root.child(div().flex_1())
             .child(
                 div()
