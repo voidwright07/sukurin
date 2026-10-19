@@ -21,6 +21,9 @@ impl Grant {
     /// Sends the request from the window that owns `cx`; `done` gets the answer.
     pub fn ask<V: 'static>(cx: &mut Context<V>, done: impl Fn(&mut V, Grant, &mut Context<V>) + 'static) {
         cx.spawn(async move |this, cx| {
+            if let Err(e) = cx.background_executor().spawn(forget_refusal()).await {
+                log::warn!("could not check GNOME's stored screenshot answer: {e:#}");
+            }
             let answer = match cx.background_executor().spawn(portal::screenshot(false)).await {
                 Ok(Some(_)) => Grant::Granted,
                 Ok(None) => Grant::Refused,
@@ -34,6 +37,34 @@ impl Grant {
         })
         .detach();
     }
+}
+
+/// GNOME stores a Deny (or an Esc on its dialog) as a permanent "no", after
+/// which silent requests are refused without asking. The user just asked for
+/// the dialog, so a stored "no" for Sukurin is cleared first and GNOME asks again.
+async fn forget_refusal() -> anyhow::Result<()> {
+    use ashpd::zbus;
+    use std::collections::HashMap;
+    let conn = zbus::Connection::session().await?;
+    let store = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.impl.portal.PermissionStore",
+        "/org/freedesktop/impl/portal/PermissionStore",
+        "org.freedesktop.impl.portal.PermissionStore",
+    )
+    .await?;
+    let app = crate::identity::APP;
+    let stored: Option<Vec<String>> = match store.call::<_, _, (HashMap<String, Vec<String>>, zbus::zvariant::OwnedValue)>("Lookup", &("screenshot", "screenshot")).await {
+        Ok((apps, _)) => apps.get(app).cloned(),
+        // No entry at all means nothing was ever answered.
+        Err(_) => None,
+    };
+    log::info!("stored screenshot answer for {app}: {stored:?}");
+    if stored.is_some_and(|v| v.iter().any(|p| p == "no")) {
+        store.call::<_, _, ()>("DeletePermission", &("screenshot", "screenshot", app)).await?;
+        log::info!("cleared the stored refusal so GNOME asks again");
+    }
+    Ok(())
 }
 
 /// The "Allow screenshots" row for a window that is in front, with what GNOME answered.
