@@ -19,7 +19,7 @@ jobs:
             runner: windows-latest
             targets: x86_64-pc-windows-msvc
           - platform: macos-universal
-            runner: macos-14
+            runner: macos-15
             targets: aarch64-apple-darwin x86_64-apple-darwin
           - platform: linux-x86_64
             # 22.04 ships PipeWire 0.3.48, too old for libspa 0.10. Building here sets the glibc floor install.sh checks.

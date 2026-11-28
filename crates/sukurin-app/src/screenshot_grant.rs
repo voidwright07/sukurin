@@ -47,10 +47,7 @@ impl Grant {
                     if let Err(e) = forget_refusal().await {
                         log::warn!("could not check stored screenshot answer: {e:#}");
                     }
-                    let identifier = match handles {
-                        Some(h) => h.into_identifier().await,
-                        None => None,
-                    };
+                    let identifier = handles.and_then(portal::RawHandles::into_identifier);
                     let modal = identifier.is_some();
                     match portal::screenshot_for(false, modal, identifier).await {
                         Ok(Some(_)) => Grant::Granted,

@@ -425,10 +425,7 @@ async fn start_wayland_driver(
         .context("select RemoteDesktop pointer")?
         .response()
         .context("RemoteDesktop SelectDevices rejected")?;
-    let identifier = match handles {
-        Some(h) => h.into_identifier().await,
-        None => None,
-    };
+    let identifier = handles.and_then(crate::capture::portal::RawHandles::into_identifier);
     let started = std::time::Instant::now();
     let selected = proxy
         .start(&session, identifier.as_ref(), Default::default())

@@ -31,8 +31,8 @@ impl RawHandles {
         Some(Self { window: wh, display: dh })
     }
 
-    pub async fn into_identifier(self) -> Option<WindowIdentifier> {
-        WindowIdentifier::from_raw_handle(&self.window, self.display.as_ref()).await
+    pub fn into_identifier(self) -> Option<WindowIdentifier> {
+        smol::block_on(WindowIdentifier::from_raw_handle(&self.window, self.display.as_ref()))
     }
 }
 
