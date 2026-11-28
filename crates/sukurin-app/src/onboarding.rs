@@ -100,6 +100,15 @@ impl Onboarding {
         })
         .detach();
         this.apply(cx);
+        #[cfg(target_os = "linux")]
+        if crate::capture::wayland() {
+            Grant::check(cx, |this, grant, cx| {
+                if this.grant == Grant::Unasked {
+                    this.grant = grant;
+                    cx.notify();
+                }
+            });
+        }
         this
     }
 
@@ -215,7 +224,7 @@ impl Onboarding {
     /// Saving and re-registering happen on release, which closing the window
     /// by its title bar also triggers.
     fn finish(&mut self, window: &mut Window) {
-        if cfg!(windows)
+        if cfg!(any(windows, target_os = "linux"))
             && self.autostart != autostart::is_enabled()
             && let Err(e) = autostart::set(self.autostart)
         {
@@ -276,6 +285,35 @@ impl Onboarding {
     }
 
     fn shortcut_step(&self, cx: &mut Context<Self>) -> Div {
+        #[cfg(target_os = "linux")]
+        if crate::capture::wayland() {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "sukurin".into());
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(header(
+                    "Set up your capture shortcut",
+                    "On Wayland, global shortcuts are configured in your desktop's keyboard settings.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(14.))
+                        .rounded(px(8.))
+                        .bg(T.control)
+                        .child(div().text_color(T.text2).child("Add a custom shortcut pointing at:"))
+                        .child(div().font_family(MONO_FONT).text_size(px(12.)).text_color(T.text).child(format!("{exe} --capture area")))
+                        .child(div().text_size(px(12.)).text_color(T.text3).child(
+                            "You can also capture anytime from the system tray menu, or use --capture scrolling, window, screen, or text.",
+                        )),
+                );
+        }
         let selected = self.selected();
         let mut cards = div().flex().gap(px(12.));
         for (key, about) in PRESETS {
@@ -337,9 +375,9 @@ impl Onboarding {
 
     fn options_step(&self, cx: &mut Context<Self>) -> Div {
         let mut rows = div().flex().flex_col().rounded(px(8.)).bg(T.control);
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             rows = rows.child(
-                option("autostart", "Start Sukurin when you sign in", "Its shortcuts only work while it's running.", switch(self.autostart))
+                option("autostart", "Start Sukurin when you sign in", "Keeps Sukurin ready in the system tray after a reboot.", switch(self.autostart))
                     .hover(|d| d.bg(T.hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.autostart = !this.autostart;
@@ -347,12 +385,17 @@ impl Onboarding {
                     })),
             );
         }
+        let save_desc = if cfg!(windows) {
+            "Keeps a copy in Pictures\\Sukurin. Captures always go to the clipboard."
+        } else {
+            "Keeps a copy in Pictures/Sukurin. Captures always go to the clipboard."
+        };
         rows = rows
             .child(
                 option(
                     "auto-save",
                     "Save every capture",
-                    "Keeps a copy in Pictures\\Sukurin. Captures always go to the clipboard.",
+                    save_desc,
                     switch(self.settings.auto_save),
                 )
                 .hover(|d| d.bg(T.hover))
@@ -391,10 +434,10 @@ impl Onboarding {
     }
 
     #[cfg(target_os = "linux")]
-    fn ask_grant(&mut self, cx: &mut Context<Self>) {
+    fn ask_grant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grant = Grant::Asking;
         cx.notify();
-        Grant::ask(cx, |this, grant, cx| {
+        Grant::ask(window, cx, |this, grant, cx| {
             this.grant = grant;
             cx.notify();
         });
@@ -402,16 +445,30 @@ impl Onboarding {
 
     fn ready_step(&self, cx: &mut Context<Self>) -> Div {
         let step = div().flex().flex_col().gap(px(28.));
-        // On GNOME Wayland the shortcuts never fire, so the screenshot
-        // permission, the step that makes captures work there, comes first.
+        // On Wayland the screenshot permission makes Sukurin's overlay work,
+        // so it comes first.
         #[cfg(target_os = "linux")]
         let step = step.when(crate::capture::wayland(), |d| {
-            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, _, cx| this.ask_grant(cx))))
+            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, window, cx| this.ask_grant(window, cx))))
         });
         step.child(self.ready_body(cx))
     }
 
     fn ready_body(&self, cx: &mut Context<Self>) -> Div {
+        #[cfg(target_os = "linux")]
+        if crate::capture::wayland() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(div().text_color(T.text2).child("Capture from the system tray menu or your desktop shortcut."))
+                .child(
+                    button("try", "Try a capture", false)
+                        .mt(px(4.))
+                        .on_click(cx.listener(|this, _, window, cx| this.try_capture(window, cx))),
+                );
+        }
         let Some(key) = self.active(CAPTURE) else {
             let why = match self.selected().and_then(|s| self.problems.get(&(CAPTURE, s.clone())).map(|p| (s, p.message()))) {
                 Some((s, p)) => format!("{s}: {p}. Go back and pick another, or capture from the tray icon."),

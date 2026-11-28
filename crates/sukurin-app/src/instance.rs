@@ -19,10 +19,11 @@ pub fn requests(args: impl IntoIterator<Item = String>) -> Vec<Command> {
                     None | Some("area") => Some(Mode::Area),
                     Some("window") => Some(Mode::Window),
                     Some("screen") => Some(Mode::Screen),
+                    Some("scrolling") => Some(Mode::Scrolling),
                     Some("repeat") => Some(Mode::Repeat),
                     Some("text") => Some(Mode::Text),
                     Some(other) => {
-                        log::warn!("unknown capture mode {other:?}; expected area, window, screen, repeat or text");
+                        log::warn!("unknown capture mode {other:?}; expected area, window, screen, scrolling, repeat or text");
                         None
                     }
                 };
@@ -122,6 +123,7 @@ mod tests {
     #[test]
     fn capture_names_its_mode_and_defaults_to_area() {
         assert!(matches!(parse("--capture window")[..], [Command::Capture(Mode::Window)]));
+        assert!(matches!(parse("--capture scrolling")[..], [Command::Capture(Mode::Scrolling)]));
         assert!(matches!(parse("--capture")[..], [Command::Capture(Mode::Area)]));
         assert!(matches!(parse("--capture --library")[..], [Command::Capture(Mode::Area), Command::OpenLibrary]));
     }

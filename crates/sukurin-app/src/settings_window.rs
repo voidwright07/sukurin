@@ -46,6 +46,15 @@ impl SettingsWindow {
         })
         .detach();
         this.apply(cx);
+        #[cfg(target_os = "linux")]
+        if crate::capture::wayland() {
+            Grant::check(cx, |this, grant, cx| {
+                if this.grant == Grant::Unasked {
+                    this.grant = grant;
+                    cx.notify();
+                }
+            });
+        }
         this
     }
 
@@ -125,10 +134,10 @@ impl SettingsWindow {
     }
 
     #[cfg(target_os = "linux")]
-    fn ask_grant(&mut self, cx: &mut Context<Self>) {
+    fn ask_grant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grant = Grant::Asking;
         cx.notify();
-        Grant::ask(cx, |this, grant, cx| {
+        Grant::ask(window, cx, |this, grant, cx| {
             this.grant = grant;
             cx.notify();
         });
@@ -233,14 +242,47 @@ impl Render for SettingsWindow {
             .overflow_y_scroll()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev, _, cx| this.key_down(ev, cx)));
-        // On GNOME Wayland the shortcuts below never fire, so the screenshot
-        // permission, the step that makes captures work there, comes first.
+        // On Wayland, X11 global key grabs never fire, so the screenshot
+        // permission comes first and the shortcuts section explains how to
+        // bind Sukurin in the desktop's own keyboard settings.
         #[cfg(target_os = "linux")]
-        let root = root.when(crate::capture::wayland(), |d| {
-            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, _, cx| this.ask_grant(cx))))
+        let wayland = crate::capture::wayland();
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+        #[cfg(target_os = "linux")]
+        let root = root.when(wayland, |d| {
+            d.child(screenshot_grant::section(self.grant, cx.listener(|this, _, window, cx| this.ask_grant(window, cx))))
         });
-        let root = root
-            .child(
+        let root = if wayland {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "sukurin".into());
+            root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Global shortcuts"))
+                    .child(div().text_size(px(12.)).text_color(T.text3).child(
+                        "Wayland does not deliver app-registered global hotkeys. Add a custom keyboard shortcut in your desktop settings running:",
+                    ))
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(T.control)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .text_color(T.text2)
+                            .child(format!("{exe} --capture area")),
+                    )
+                    .child(div().text_size(px(12.)).text_color(T.text3).child(
+                        "Replace area with window, screen, scrolling, repeat or text for other modes.",
+                    )),
+            )
+        } else {
+            root.child(
                 div()
                     .flex()
                     .flex_col()
@@ -270,7 +312,8 @@ impl Render for SettingsWindow {
                     ),
                 )
             })
-            .when(self.released, |d| d.child(div().text_size(px(12.)).text_color(T.text2).child(system_keys::SIGN_OUT_HINT)));
+            .when(self.released, |d| d.child(div().text_size(px(12.)).text_color(T.text2).child(system_keys::SIGN_OUT_HINT)))
+        };
         root.child(div().flex_1())
             .child(
                 div()

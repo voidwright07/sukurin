@@ -237,7 +237,7 @@ pub fn run(cmd: Command, cx: &mut App) {
         Command::ToggleAutostart => {
             let enable = !crate::autostart::is_enabled();
             match crate::autostart::set(enable) {
-                Ok(()) => log::info!("start with Windows: {enable}"),
+                Ok(()) => log::info!("start at login: {enable}"),
                 Err(e) => log::error!("could not change start-up setting: {e:#}"),
             }
         }
@@ -292,22 +292,25 @@ fn portal_capture(mode: Mode, cursor: sukurin_core::PointPx, started: Instant, c
                     if let Ok(dir) = std::env::var("SUKURIN_DUMP_FRAME") {
                         dump_png(&format!("{dir}/desktop.png"), &desktop);
                     }
-                    let opened = capture::display_part(desktop.clone(), &display)
-                        .and_then(|bitmap| open_overlay(Frame { display: display.clone(), bitmap, taken_at }, cursor, mode, started, cx));
+                    let (bitmap, actual_display) = capture::display_part_fit(desktop.clone(), &display);
+                    let opened = open_overlay(Frame { display: actual_display.clone(), bitmap, taken_at }, cursor, mode, started, cx);
                     match opened {
                         Ok(()) => follow_placement(desktop, taken_at, cx),
                         Err(e) => {
                             log::error!("capture failed: {e:#}");
-                            show_toast(Content::Note { title: "Capture failed".into(), lines: vec![format!("{e:#}")] }, &display, cx);
+                            show_toast(Content::Note { title: "Capture failed".into(), lines: vec![format!("{e:#}")] }, &actual_display, cx);
                         }
                     }
                 });
                 return;
             }
-            Ok(None) => "GNOME returned no screenshot".to_string(),
+            Ok(None) => format!("{} returned no screenshot", crate::identity::desktop_name()),
             Err(e) => format!("{e:#}"),
         };
-        log::warn!("silent screenshot refused ({refused}) while running in {}; using GNOME's picker", crate::identity::current_unit());
+        log::warn!(
+            "silent screenshot refused ({refused}) while running in {}; using desktop picker",
+            crate::identity::current_unit()
+        );
         cx.update(|cx| permission_hint(&display, cx));
         let picked = cx.background_executor().spawn(portal::screenshot(true)).await;
         cx.update(|cx| {
@@ -346,13 +349,14 @@ fn permission_hint(display: &Display, cx: &mut App) {
     if SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let desktop = crate::identity::desktop_name();
     log::info!("showing the screenshot permission hint");
     show_toast(
         Content::Note {
-            title: "GNOME's picker is taking this one".into(),
+            title: format!("{desktop}'s picker is taking this one"),
             lines: vec![
-                "Sukurin's own overlay needs GNOME's permission to take screenshots.".into(),
-                "Open Settings from the tray and choose Allow screenshots.".into(),
+                format!("Sukurin's overlay needs {desktop}'s screenshot permission."),
+                "Open Settings from the tray and click Allow screenshots.".into(),
             ],
         },
         display,
@@ -531,7 +535,7 @@ fn on_overlay(overlay: Entity<Overlay>, ev: &OverlayEvent, cx: &mut App) {
             close_overlay(cx);
             delayed_capture(display, cx);
         }
-        OverlayEvent::Capture { rect, after } => {
+        OverlayEvent::Capture { rect, after, cursor } => {
             let frame = overlay.read(cx).frame().clone();
             log::debug!("selection {rect:?} on the {}x{} frame of {} {:?}", frame.bitmap.width(), frame.bitmap.height(), frame.display.name, frame.display.rect);
             close_overlay(cx);
@@ -545,7 +549,7 @@ fn on_overlay(overlay: Entity<Overlay>, ev: &OverlayEvent, cx: &mut App) {
             };
             match after {
                 After::Recognize => recognize_shot(shot, frame.display, cx),
-                After::Scroll => start_scrolling(shot, frame.display, cx),
+                After::Scroll => start_scrolling(shot, frame.display, *cursor, cx),
                 After::Thumbnail => {
                     cx.global_mut::<Sukurin>().last_area = Some(shot.source_rect);
                     copy_to_clipboard(&shot);
@@ -677,7 +681,68 @@ pub fn copy_to_clipboard(shot: &Shot) {
     copy_bitmap(shot.bitmap.clone());
 }
 
+#[cfg(target_os = "linux")]
+fn linux_clipboard_sender() -> &'static std::sync::mpsc::Sender<(Bitmap, Option<std::sync::mpsc::Sender<Result<()>>>)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(Bitmap, Option<std::sync::mpsc::Sender<Result<()>>>)>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Bitmap, Option<std::sync::mpsc::Sender<Result<()>>>)>();
+        let _ = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
+            // Keep one arboard::Clipboard alive so the X11 selection or Wayland
+            // data-control offer remains available for pasting after copying.
+            let mut clipboard: Option<arboard::Clipboard> = None;
+            for (b, reply) in rx {
+                let (w, h) = (b.width() as usize, b.height() as usize);
+                let rgba = b.to_rgba();
+                let res = (|| -> Result<()> {
+                    if clipboard.is_none() {
+                        clipboard = Some(arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("{e}"))?);
+                    }
+                    let attempt = clipboard
+                        .as_mut()
+                        .unwrap()
+                        .set_image(arboard::ImageData { width: w, height: h, bytes: rgba.as_slice().into() });
+                    match attempt {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            let mut fresh = arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+                            fresh
+                                .set_image(arboard::ImageData { width: w, height: h, bytes: rgba.as_slice().into() })
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                            clipboard = Some(fresh);
+                            Ok(())
+                        }
+                    }
+                })();
+                if let Err(e) = &res {
+                    log::error!("clipboard: {e:#}");
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(res);
+                }
+            }
+        });
+        tx
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn copy_bitmap_sync(b: Bitmap) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    linux_clipboard_sender()
+        .send((b, Some(tx)))
+        .map_err(|_| anyhow::anyhow!("clipboard worker exited"))?;
+    rx.recv().map_err(|_| anyhow::anyhow!("clipboard worker stopped"))?
+}
+
 fn copy_bitmap(b: Bitmap) {
+    #[cfg(target_os = "linux")]
+    {
+        if linux_clipboard_sender().send((b, None)).is_err() {
+            log::error!("clipboard: worker exited");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     std::thread::spawn(move || {
         let data = arboard::ImageData { width: b.width() as usize, height: b.height() as usize, bytes: b.to_rgba().into() };
         if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_image(data)) {
@@ -814,16 +879,26 @@ fn recognize_shot(shot: Shot, display: Display, cx: &mut App) {
 /// most of the region, which is what makes alignment reliable.
 const SCROLL_NOTCHES: i32 = 2;
 const SETTLE: Duration = Duration::from_millis(120);
+#[cfg(target_os = "linux")]
+const WAYLAND_SETTLE: Duration = Duration::from_millis(320);
+#[cfg(target_os = "linux")]
+const WAYLAND_MANUAL_POLL: Duration = Duration::from_millis(250);
 /// Consecutive unchanged frames that mean the page has ended.
 const END_AFTER: u32 = 3;
+#[cfg(target_os = "linux")]
+const WAYLAND_END_AFTER: u32 = 4;
 /// A frame is used only once two grabs this far apart agree, so a page
 /// caught mid-repaint is never stitched.
 const STABLE_GAP: Duration = Duration::from_millis(40);
 const STABLE_TRIES: usize = 4;
 
-fn start_scrolling(first: Shot, display: Display, cx: &mut App) {
+fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::PointPx, cx: &mut App) {
     let region = first.source_rect;
     let s = display.scale;
+    #[cfg(target_os = "linux")]
+    let wayland = capture::wayland();
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
     let (_, display_id) = gpui_display(&display, cx);
     let screen = Bounds::new(
         point(px(display.rect.x as f32 / s), px(display.rect.y as f32 / s)),
@@ -841,19 +916,39 @@ fn start_scrolling(first: Shot, display: Display, cx: &mut App) {
     let opts = WindowOptions {
         app_id: Some(sukurin_ui::APP_ID.into()),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(scroll::WIDTH), px(scroll::HEIGHT))))),
-        titlebar: None,
-        kind: WindowKind::PopUp,
+        titlebar: if wayland {
+            Some(TitlebarOptions { title: Some("Scrolling capture".into()), ..Default::default() })
+        } else {
+            None
+        },
+        kind: if wayland { WindowKind::Normal } else { WindowKind::PopUp },
         focus: true,
         show: true,
-        is_movable: false,
+        is_movable: wayland,
         is_resizable: false,
         is_minimizable: false,
         display_id,
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: if wayland {
+            WindowBackgroundAppearance::Opaque
+        } else {
+            WindowBackgroundAppearance::Transparent
+        },
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    let handles_cell = std::rc::Rc::new(std::cell::Cell::new(None));
+    #[cfg(target_os = "linux")]
+    let handles_for_window = handles_cell.clone();
     let opened = open_window(opts, cx, |window, cx| {
-        let hud = cx.new(|cx| ScrollHud::new(s, cx));
+        #[cfg(target_os = "linux")]
+        handles_for_window.set(crate::capture::portal::RawHandles::from_window(window));
+        let hud = cx.new(|cx| {
+            let mut h = ScrollHud::new(s, !wayland, cx);
+            if wayland {
+                h.status = Some("Starting scrolling…".into());
+            }
+            h
+        });
         let focus = hud.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         hud
@@ -865,6 +960,8 @@ fn start_scrolling(first: Shot, display: Display, cx: &mut App) {
             return;
         }
     };
+    #[cfg(target_os = "linux")]
+    let handles = handles_cell.get();
     cx.subscribe(&hud, |_, a: &HudAction, cx| {
         let Some(session) = cx.global_mut::<Sukurin>().scrolling.as_mut() else { return };
         match a {
@@ -886,10 +983,19 @@ fn start_scrolling(first: Shot, display: Display, cx: &mut App) {
         h.height_px = stitcher.height();
         h.frames = stitcher.frames();
     });
-    scroll::move_cursor(region.x + region.w as i32 / 2, region.y + region.h as i32 / 2);
+    let center_x = region.x + region.w as i32 / 2;
+    let center_y = region.y + region.h as i32 / 2;
+    let release_x = display.rect.x + release_cursor.x;
+    let release_y = display.rect.y + release_cursor.y;
+    let target = scroll::Target {
+        center_x,
+        center_y,
+        delta_logical_x: (center_x - release_x) as f64 / s as f64,
+        delta_logical_y: (center_y - release_y) as f64 / s as f64,
+    };
     cx.global_mut::<Sukurin>().scrolling = Some(Scrolling {
         hud_window,
-        hud,
+        hud: hud.clone(),
         region,
         display,
         stitcher,
@@ -899,33 +1005,145 @@ fn start_scrolling(first: Shot, display: Display, cx: &mut App) {
     });
     log::info!("scrolling capture started");
 
-    cx.spawn(async move |cx| loop {
-        let paused = cx.update(|cx| {
-            let s = cx.global::<Sukurin>().scrolling.as_ref()?;
-            Some(s.hud.read(cx).paused)
+    cx.spawn(async move |cx| {
+        // Give the compositor a moment to unmap the fullscreen overlay on Linux.
+        #[cfg(target_os = "linux")]
+        cx.background_executor().timer(Duration::from_millis(180)).await;
+
+        let mut driver = cx
+            .background_executor()
+            .spawn(async move {
+                scroll::Driver::start(
+                    target,
+                    #[cfg(target_os = "linux")]
+                    handles,
+                )
+                .await
+            })
+            .await;
+        let auto_scroll = driver.can_auto_scroll();
+        let _ = cx.update(|cx| {
+            hud.update(cx, |h, cx| {
+                h.auto_scroll = auto_scroll;
+                h.status = None;
+                cx.notify();
+            });
         });
-        match paused {
-            None => break,
-            Some(false) => scroll::wheel_down(SCROLL_NOTCHES),
-            Some(true) => {}
-        }
-        cx.background_executor().timer(SETTLE).await;
-        let mut frame = cx.update(grab_scroll_region);
-        for _ in 0..STABLE_TRIES {
-            let Some(Ok(prev)) = &frame else { break };
-            cx.background_executor().timer(STABLE_GAP).await;
-            let next = cx.update(grab_scroll_region);
-            let settled = matches!(&next, Some(Ok(b)) if b == prev);
-            frame = next;
-            if settled {
+
+        loop {
+            let hud_alive = hud_window.update(cx, |_, _, _| ()).is_ok();
+            if !hud_alive {
+                cx.update(|cx| finish_scrolling(Some(HudAction::Cancel), cx));
+                break;
+            }
+            let state = cx.update(|cx| {
+                let s = cx.global::<Sukurin>().scrolling.as_ref()?;
+                if s.end.is_some() {
+                    return Some((true, None));
+                }
+                Some((false, Some((s.hud.read(cx).paused, s.display.clone(), s.region))))
+            });
+            let Some((ending, Some((paused, display, region)))) = state else {
+                // Either session is gone or user clicked Stop/Cancel while waiting.
+                if matches!(state, Some((true, _))) {
+                    cx.update(|cx| {
+                        let end = cx.global::<Sukurin>().scrolling.as_ref().and_then(|s| s.end);
+                        finish_scrolling(end, cx);
+                    });
+                }
+                break;
+            };
+            if ending {
+                break;
+            }
+            if paused {
+                cx.background_executor().timer(SETTLE).await;
+                continue;
+            }
+            if auto_scroll {
+                driver = cx
+                    .background_executor()
+                    .spawn(async move {
+                        driver.wheel_down(SCROLL_NOTCHES).await;
+                        driver
+                    })
+                    .await;
+            }
+
+            #[cfg(target_os = "linux")]
+            let frame = if wayland {
+                let wait = if auto_scroll { WAYLAND_SETTLE } else { WAYLAND_MANUAL_POLL };
+                cx.background_executor().timer(wait).await;
+                let still_running = cx.update(|cx| {
+                    cx.global::<Sukurin>().scrolling.as_ref().is_some_and(|s| s.end.is_none())
+                });
+                if !still_running {
+                    None
+                } else {
+                    Some(
+                        cx.background_executor()
+                            .spawn(async move { grab_wayland_scroll_region(display, region).await })
+                            .await,
+                    )
+                }
+            } else {
+                cx.background_executor().timer(SETTLE).await;
+                let mut frame = cx.update(grab_scroll_region);
+                for _ in 0..STABLE_TRIES {
+                    let Some(Ok(prev)) = &frame else { break };
+                    cx.background_executor().timer(STABLE_GAP).await;
+                    let next = cx.update(grab_scroll_region);
+                    let settled = matches!(&next, Some(Ok(b)) if b == prev);
+                    frame = next;
+                    if settled {
+                        break;
+                    }
+                }
+                frame
+            };
+
+            #[cfg(not(target_os = "linux"))]
+            let frame = {
+                let _ = (display, region);
+                cx.background_executor().timer(SETTLE).await;
+                let mut frame = cx.update(grab_scroll_region);
+                for _ in 0..STABLE_TRIES {
+                    let Some(Ok(prev)) = &frame else { break };
+                    cx.background_executor().timer(STABLE_GAP).await;
+                    let next = cx.update(grab_scroll_region);
+                    let settled = matches!(&next, Some(Ok(b)) if b == prev);
+                    frame = next;
+                    if settled {
+                        break;
+                    }
+                }
+                frame
+            };
+
+            #[cfg(target_os = "linux")]
+            let end_after = if wayland { WAYLAND_END_AFTER } else { END_AFTER };
+            #[cfg(not(target_os = "linux"))]
+            let end_after = END_AFTER;
+
+            if !cx.update(|cx| stitch_frame(frame, auto_scroll, end_after, cx)) {
                 break;
             }
         }
-        if !cx.update(|cx| stitch_frame(frame, cx)) {
-            break;
-        }
+
+        cx.background_executor().spawn(driver.close()).await;
     })
     .detach();
+}
+
+#[cfg(target_os = "linux")]
+async fn grab_wayland_scroll_region(display: Display, region: RectPx) -> Result<Bitmap> {
+    let desktop = crate::capture::portal::screenshot(false)
+        .await?
+        .context("screenshot cancelled")?;
+    let (frame_bitmap, actual) = capture::display_part_fit(desktop, &display);
+    frame_bitmap
+        .crop(region.translate(-actual.rect.x, -actual.rect.y))
+        .context("scroll region left the display")
 }
 
 /// `None` once the session has ended.
@@ -945,7 +1163,7 @@ fn grab_scroll_region(cx: &mut App) -> Option<Result<Bitmap>> {
 }
 
 /// Stitches one settled frame. Returns false once the session is over.
-fn stitch_frame(grabbed: Option<Result<Bitmap>>, cx: &mut App) -> bool {
+fn stitch_frame(grabbed: Option<Result<Bitmap>>, auto_scroll: bool, end_after: u32, cx: &mut App) -> bool {
     if let Some(grabbed) = grabbed {
         let bitmap = match grabbed {
             Ok(b) => b,
@@ -965,13 +1183,24 @@ fn stitch_frame(grabbed: Option<Result<Bitmap>>, cx: &mut App) -> bool {
                 image::ExtendedColorType::Rgba8,
             );
         }
-        let session = cx.global_mut::<Sukurin>().scrolling.as_mut().unwrap();
+        let Some(session) = cx.global_mut::<Sukurin>().scrolling.as_mut() else {
+            return false;
+        };
+        if session.end.is_some() {
+            let end = session.end;
+            finish_scrolling(end, cx);
+            return false;
+        }
         let pushed = session.stitcher.push(&bitmap);
         match pushed {
             Push::Unchanged => session.unchanged += 1,
             Push::Added(_) | Push::Lost => session.unchanged = 0,
         }
-        let (height, frames, ended) = (session.stitcher.height(), session.stitcher.frames(), session.unchanged >= END_AFTER);
+        let (height, frames, ended) = (
+            session.stitcher.height(),
+            session.stitcher.frames(),
+            auto_scroll && session.unchanged >= end_after,
+        );
         let hud = session.hud.clone();
         let paused = hud.read(cx).paused;
         let at_limit = hud.update(cx, |h, cx| {

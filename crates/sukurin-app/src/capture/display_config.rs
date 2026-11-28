@@ -47,24 +47,36 @@ pub async fn monitors() -> Result<Vec<Monitor>> {
             current.or(modes.first()).map(|m| (id.0.clone(), (m.1 as u32, m.2 as u32)))
         })
         .collect();
-    let logical: Vec<(i32, i32, f64, Vec<String>)> =
-        logical.into_iter().map(|(x, y, scale, _, _, ids, _)| (x, y, scale, ids.into_iter().map(|id| id.0).collect())).collect();
+    let logical: Vec<(i32, i32, f64, u32, Vec<String>)> = logical
+        .into_iter()
+        .map(|(x, y, scale, transform, _, ids, _)| (x, y, scale, transform, ids.into_iter().map(|id| id.0).collect()))
+        .collect();
     layout(&logical, &sizes)
 }
 
-/// Logical monitors (position, scale, connectors) and each connector's mode in
-/// physical pixels, laid out at the largest scale: the geometry of the portal's
-/// screenshot.
-fn layout(logical: &[(i32, i32, f64, Vec<String>)], sizes: &HashMap<String, (u32, u32)>) -> Result<Vec<Monitor>> {
+/// Logical monitors (position, scale, transform, connectors) and each
+/// connector's mode in physical pixels, laid out at the largest scale: the
+/// geometry of the portal's screenshot.
+///
+/// Coordinates are normalized to the bounding box top-left so monitors placed
+/// to the left of or above `(0, 0)` still map cleanly into the portal image.
+/// Rotated transforms (90°/270°, odd transform values) swap width and height.
+fn layout(logical: &[(i32, i32, f64, u32, Vec<String>)], sizes: &HashMap<String, (u32, u32)>) -> Result<Vec<Monitor>> {
     let stage = logical.iter().map(|l| l.2).fold(1.0f64, f64::max);
+    let min_x = logical.iter().map(|l| l.0).min().unwrap_or(0);
+    let min_y = logical.iter().map(|l| l.1).min().unwrap_or(0);
     logical
         .iter()
-        .map(|(x, y, scale, connectors)| {
+        .map(|(x, y, scale, transform, connectors)| {
             let name = connectors.first().ok_or_else(|| anyhow!("logical monitor without a connector"))?;
-            let (w, h) = sizes.get(name).ok_or_else(|| anyhow!("no mode for {name}"))?;
-            let (lw, lh) = ((*w as f64 / scale).round() as u32, (*h as f64 / scale).round() as u32);
+            let (raw_w, raw_h) = *sizes.get(name).ok_or_else(|| anyhow!("no mode for {name}"))?;
+            // Mutter transform: 0=normal, 1=90°, 2=180°, 3=270°, 4=flipped, 5=90°+flip, 6=180°+flip, 7=270°+flip.
+            let (w, h) = if transform % 2 == 1 { (raw_h, raw_w) } else { (raw_w, raw_h) };
+            let (lw, lh) = ((w as f64 / scale).round() as u32, (h as f64 / scale).round() as u32);
             let to_stage = |v: u32| (v as f64 * stage).round() as u32;
-            let rect = RectPx::new(to_stage(*x as u32) as i32, to_stage(*y as u32) as i32, to_stage(lw), to_stage(lh));
+            let rel_x = (*x - min_x).max(0) as u32;
+            let rel_y = (*y - min_y).max(0) as u32;
+            let rect = RectPx::new(to_stage(rel_x) as i32, to_stage(rel_y) as i32, to_stage(lw), to_stage(lh));
             Ok(Monitor { display: Display { rect, scale: stage as f32, name: name.clone() }, logical: (lw, lh), scale: *scale as f32 })
         })
         .collect()
@@ -80,7 +92,7 @@ mod tests {
 
     #[test]
     fn unscaled_monitors_keep_their_pixels() {
-        let m = layout(&[(0, 0, 1.0, vec!["DP-1".into()]), (2560, 0, 1.0, vec!["HDMI-1".into()])], &sizes()).unwrap();
+        let m = layout(&[(0, 0, 1.0, 0, vec!["DP-1".into()]), (2560, 0, 1.0, 0, vec!["HDMI-1".into()])], &sizes()).unwrap();
         assert_eq!(m[0].display.rect, RectPx::new(0, 0, 2560, 1440));
         assert_eq!(m[1].display.rect, RectPx::new(2560, 0, 1920, 1080));
         assert_eq!((m[0].display.scale, m[1].display.scale), (1.0, 1.0));
@@ -89,7 +101,7 @@ mod tests {
 
     #[test]
     fn a_2x_monitor_doubles_its_unscaled_neighbour() {
-        let m = layout(&[(0, 0, 2.0, vec!["DP-1".into()]), (1280, 0, 1.0, vec!["HDMI-1".into()])], &sizes()).unwrap();
+        let m = layout(&[(0, 0, 2.0, 0, vec!["DP-1".into()]), (1280, 0, 1.0, 0, vec!["HDMI-1".into()])], &sizes()).unwrap();
         assert_eq!(m[0].display.rect, RectPx::new(0, 0, 2560, 1440));
         assert_eq!(m[1].display.rect, RectPx::new(2560, 0, 3840, 2160));
         assert_eq!(m[1].display.scale, 2.0);
@@ -99,10 +111,24 @@ mod tests {
 
     #[test]
     fn a_fractional_monitor_sets_the_stage_scale() {
-        let m = layout(&[(0, 0, 1.0, vec!["DP-1".into()]), (2560, 0, 1.5, vec!["HDMI-1".into()])], &sizes()).unwrap();
+        let m = layout(&[(0, 0, 1.0, 0, vec!["DP-1".into()]), (2560, 0, 1.5, 0, vec!["HDMI-1".into()])], &sizes()).unwrap();
         assert_eq!(m[0].display.rect, RectPx::new(0, 0, 3840, 2160));
         assert_eq!(m[1].display.rect, RectPx::new(3840, 0, 1920, 1080));
         assert_eq!(m[0].display.scale, 1.5);
         assert_eq!((m[1].logical, m[1].scale), ((1280, 720), 1.5));
+    }
+
+    #[test]
+    fn negative_monitor_origins_normalise_into_the_portal_image() {
+        let m = layout(&[(-1920, 0, 1.0, 0, vec!["HDMI-1".into()]), (0, 0, 1.0, 0, vec!["DP-1".into()])], &sizes()).unwrap();
+        assert_eq!(m[0].display.rect, RectPx::new(0, 0, 1920, 1080));
+        assert_eq!(m[1].display.rect, RectPx::new(1920, 0, 2560, 1440));
+    }
+
+    #[test]
+    fn rotated_portrait_monitors_swap_dimensions() {
+        let m = layout(&[(0, 0, 1.0, 0, vec!["DP-1".into()]), (2560, 0, 1.0, 1, vec!["HDMI-1".into()])], &sizes()).unwrap();
+        assert_eq!(m[1].display.rect, RectPx::new(2560, 0, 1080, 1920));
+        assert_eq!(m[1].logical, (1080, 1920));
     }
 }

@@ -55,7 +55,7 @@ pub enum After {
 }
 
 pub enum OverlayEvent {
-    Capture { rect: RectPx, after: After },
+    Capture { rect: RectPx, after: After, cursor: PointPx },
     Delay,
     Cancel,
 }
@@ -279,7 +279,7 @@ impl Overlay {
                 (_, true) => After::Edit,
                 _ => After::Thumbnail,
             };
-            cx.emit(OverlayEvent::Capture { rect, after });
+            cx.emit(OverlayEvent::Capture { rect, after, cursor: self.cursor });
         }
     }
 

@@ -51,14 +51,32 @@ impl Capturer {
         #[cfg(not(windows))]
         {
             #[cfg(target_os = "linux")]
-            let rects = randr_rects()?;
-            let monitors = xcap::Monitor::all()?
+            let is_wayland = wayland();
+            #[cfg(target_os = "linux")]
+            let rects = match randr_rects() {
+                Ok(r) => r,
+                Err(e) if is_wayland => {
+                    log::warn!("RandR unavailable on Wayland (no Xwayland?): {e:#}");
+                    std::collections::HashMap::new()
+                }
+                Err(e) => return Err(e),
+            };
+            let raw_monitors = match xcap::Monitor::all() {
+                Ok(ms) => ms,
+                #[cfg(target_os = "linux")]
+                Err(e) if is_wayland => {
+                    log::warn!("xcap monitor enumeration unavailable on Wayland: {e:#}");
+                    Vec::new()
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let monitors = raw_monitors
                 .into_iter()
                 .map(|m| {
                     #[cfg(target_os = "linux")]
                     let (rect, scale) = (
                         m.id().ok().and_then(|id| rects.get(&id).copied()).unwrap_or_default(),
-                        if wayland() { 1.0 } else { m.scale_factor().unwrap_or(1.0) },
+                        if is_wayland { 1.0 } else { m.scale_factor().unwrap_or(1.0) },
                     );
                     #[cfg(not(target_os = "linux"))]
                     let (rect, scale) = (
@@ -90,11 +108,19 @@ impl Capturer {
         match smol::block_on(display_config::monitors()) {
             Ok(monitors) => {
                 for m in &monitors {
-                    log::debug!("GNOME display {}: {:?} at scale {}, {}x{} logical at {}", m.display.name, m.display.rect, m.display.scale, m.logical.0, m.logical.1, m.scale);
+                    log::debug!(
+                        "GNOME display {}: {:?} at scale {}, {}x{} logical at {}",
+                        m.display.name,
+                        m.display.rect,
+                        m.display.scale,
+                        m.logical.0,
+                        m.logical.1,
+                        m.scale
+                    );
                 }
                 self.wayland = monitors;
             }
-            Err(e) => log::warn!("monitor layout from GNOME unavailable, using RandR: {e:#}"),
+            Err(e) => log::debug!("monitor layout from GNOME unavailable, using fallback: {e:#}"),
         }
     }
 
@@ -122,7 +148,15 @@ impl Capturer {
 
     pub fn display_at(&self, p: PointPx) -> Option<Display> {
         let all = self.displays();
-        all.iter().find(|d| d.rect.contains(p)).or(all.first()).cloned()
+        let found = all.iter().find(|d| d.rect.contains(p)).or(all.first()).cloned();
+        #[cfg(target_os = "linux")]
+        if found.is_none() && wayland() {
+            // Pure Wayland without GNOME DisplayConfig or Xwayland: portal
+            // screenshots still return the whole desktop, and display_part
+            // adopts its real bounds.
+            return Some(Display { rect: RectPx::new(0, 0, 0, 0), scale: 1.0, name: "Wayland".into() });
+        }
+        found
     }
 
     /// Frees the memory grabs read the screen through. The next grab pays
@@ -162,7 +196,8 @@ impl Capturer {
             #[cfg(target_os = "linux")]
             if wayland() {
                 let desktop = smol::block_on(portal::screenshot(false))?.ok_or_else(|| anyhow!("screenshot cancelled"))?;
-                return Ok(Frame { display: display.clone(), bitmap: display_part(desktop, display)?, taken_at: SystemTime::now() });
+                let (bitmap, actual) = display_part_fit(desktop, display);
+                return Ok(Frame { display: actual, bitmap, taken_at: SystemTime::now() });
             }
             let (_, m) = self
                 .monitors
@@ -177,7 +212,48 @@ impl Capturer {
     }
 }
 
-/// The display's part of a whole-desktop portal screenshot.
+/// The display's part of a whole-desktop portal screenshot, falling back to
+/// clamping or the full desktop when non-GNOME compositors (KDE, Hyprland,
+/// Sway) or Xwayland scaling disagree with the portal image's dimensions.
+#[cfg(target_os = "linux")]
+pub fn display_part_fit(desktop: Bitmap, display: &Display) -> (Bitmap, Display) {
+    let bounds = desktop.bounds();
+    if !display.rect.is_empty()
+        && let Some(cropped) = desktop.crop(display.rect)
+    {
+        return (cropped, display.clone());
+    }
+    if !display.rect.is_empty()
+        && let Some(clamped) = display.rect.intersect(&bounds)
+        && let Some(cropped) = desktop.crop(clamped)
+    {
+        log::warn!(
+            "display {} {:?} extended outside {}x{} portal screenshot; clamped to {:?}",
+            display.name,
+            display.rect,
+            bounds.w,
+            bounds.h,
+            clamped
+        );
+        let mut actual = display.clone();
+        actual.rect = clamped;
+        return (cropped, actual);
+    }
+    if !display.rect.is_empty() {
+        log::warn!(
+            "display {} {:?} did not fit {}x{} portal screenshot; using full screenshot",
+            display.name,
+            display.rect,
+            bounds.w,
+            bounds.h
+        );
+    }
+    let mut actual = display.clone();
+    actual.rect = bounds;
+    (desktop, actual)
+}
+
+/// The display's part of a whole-desktop portal screenshot (strict).
 #[cfg(target_os = "linux")]
 pub fn display_part(desktop: Bitmap, display: &Display) -> Result<Bitmap> {
     desktop.crop(display.rect).ok_or_else(|| {
@@ -222,8 +298,25 @@ pub fn cursor_position() -> PointPx {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
         PointPx::new(p.x, p.y)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if !wayland()
+            && let Some(p) = x11_cursor_position()
+        {
+            return p;
+        }
+        PointPx::default()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     PointPx::default()
+}
+
+#[cfg(target_os = "linux")]
+fn x11_cursor_position() -> Option<PointPx> {
+    let (conn, screen) = xcb::Connection::connect(None).ok()?;
+    let root = conn.get_setup().roots().nth(screen as usize)?.root();
+    let reply = conn.wait_for_reply(conn.send_request(&xcb::x::QueryPointer { window: root })).ok()?;
+    Some(PointPx::new(reply.root_x() as i32, reply.root_y() as i32))
 }
 
 /// Visible top-level windows, front to back.

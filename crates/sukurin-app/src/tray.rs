@@ -19,7 +19,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 /// the hotkeys.
 pub struct Resident {
     tray: Tray,
-    manager: GlobalHotKeyManager,
+    manager: Option<GlobalHotKeyManager>,
     /// Hotkey id to command, read by the OS hotkey callback.
     routes: Arc<Mutex<HashMap<u32, Command>>>,
     registered: Vec<HotKey>,
@@ -105,6 +105,9 @@ pub enum Problem {
     Snipping,
     /// A Win combination, which Windows keeps for itself.
     Reserved,
+    /// Wayland sessions do not deliver X11 global key grabs.
+    #[cfg(target_os = "linux")]
+    Wayland,
     Taken,
 }
 
@@ -114,6 +117,8 @@ impl Problem {
             Problem::Invalid(e) => e.clone(),
             Problem::Snipping => "Windows opens Snipping Tool with PrtSc".into(),
             Problem::Reserved => "Windows reserves this shortcut".into(),
+            #[cfg(target_os = "linux")]
+            Problem::Wayland => "Bind in your desktop's keyboard settings on Wayland".into(),
             Problem::Taken => "Another app already uses it".into(),
         }
     }
@@ -137,7 +142,9 @@ impl Resident {
     /// Registers exactly the shortcuts in `settings`, replacing whatever was
     /// registered before, and refreshes the menu labels.
     pub fn apply(&mut self, settings: &Settings) -> Vec<Refused> {
-        let _ = self.manager.unregister_all(&self.registered);
+        if let Some(manager) = &self.manager {
+            let _ = manager.unregister_all(&self.registered);
+        }
         self.registered.clear();
         let mut routes = HashMap::new();
         let mut refused = Vec::new();
@@ -158,7 +165,13 @@ impl Resident {
                         first.entry(a.id).or_insert(parsed.text);
                     }
                     Err(problem) => {
-                        log::warn!("hotkey {} unavailable: {problem:?}", parsed.text);
+                        #[cfg(target_os = "linux")]
+                        let quiet = problem == Problem::Wayland;
+                        #[cfg(not(target_os = "linux"))]
+                        let quiet = false;
+                        if !quiet {
+                            log::warn!("hotkey {} unavailable: {problem:?}", parsed.text);
+                        }
                         refused.push(Refused { action: a.id, shortcut: parsed.text, problem });
                     }
                 }
@@ -189,7 +202,9 @@ impl Resident {
             return Ok(());
         }
         self.register(shortcut)?;
-        let _ = self.manager.unregister(shortcut.hotkey);
+        if let Some(manager) = &self.manager {
+            let _ = manager.unregister(shortcut.hotkey);
+        }
         Ok(())
     }
 
@@ -198,12 +213,33 @@ impl Resident {
         if is_bare_prtsc(&shortcut.hotkey) && crate::system_keys::snipping_owns_prtsc() {
             return Err(Problem::Snipping);
         }
-        self.manager.register(shortcut.hotkey).map_err(|_| classify(&shortcut.hotkey))
+        let Some(manager) = &self.manager else {
+            #[cfg(target_os = "linux")]
+            if crate::capture::wayland() {
+                return Err(Problem::Wayland);
+            }
+            return Err(Problem::Taken);
+        };
+        manager.register(shortcut.hotkey).map_err(|_| classify(&shortcut.hotkey))
     }
 }
 
 pub fn install(tx: Sender<Command>, settings: &Settings) -> Result<(Resident, Vec<Refused>)> {
-    let manager = GlobalHotKeyManager::new()?;
+    #[cfg(target_os = "linux")]
+    let manager = if crate::capture::wayland() {
+        log::info!("Wayland session detected; skipping X11 global key grabs");
+        None
+    } else {
+        match GlobalHotKeyManager::new() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                log::warn!("global hotkeys unavailable: {e}");
+                None
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let manager = Some(GlobalHotKeyManager::new()?);
     let routes: Arc<Mutex<HashMap<u32, Command>>> = Arc::default();
     let hk_routes = routes.clone();
     let hk_tx = tx.clone();
@@ -230,7 +266,12 @@ fn build(tx: Sender<Command>) -> Result<Built> {
         (MenuItem::new("Open captures folder", true, None), Command::OpenFolder),
         (MenuItem::new("Quit Sukurin", true, None), Command::Quit),
     ];
-    let autostart = CheckMenuItem::new(if cfg!(windows) { "Start with Windows" } else { "Start at login" }, cfg!(windows), crate::autostart::is_enabled(), None);
+    let autostart = CheckMenuItem::new(
+        if cfg!(windows) { "Start with Windows" } else { "Start at login" },
+        cfg!(any(windows, target_os = "linux")),
+        crate::autostart::is_enabled(),
+        None,
+    );
     let menu = Menu::new();
     for item in &labelled {
         menu.append(item)?;

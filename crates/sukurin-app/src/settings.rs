@@ -21,6 +21,10 @@ pub struct Settings {
     /// The chat Send to AI opens.
     #[serde(default)]
     pub ai_chat: AiChat,
+    /// Persisted Wayland RemoteDesktop restore token for auto-scrolling without
+    /// repeating the permission prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_desktop_token: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,9 +185,15 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"onboarded":true}"#).unwrap();
         assert!(!s.auto_save);
         assert_eq!(s.ai_chat, AiChat::Claude);
-        let chosen = Settings { auto_save: true, ai_chat: AiChat::Gemini, ..Default::default() };
+        let chosen = Settings {
+            auto_save: true,
+            ai_chat: AiChat::Gemini,
+            remote_desktop_token: Some("tok-123".into()),
+            ..Default::default()
+        };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
         assert_eq!(back, chosen);
+        assert_eq!(s.remote_desktop_token, None);
     }
 
     #[test]

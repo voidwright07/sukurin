@@ -12,6 +12,9 @@ pub struct Recognized {
 
 pub fn recognize(b: &Bitmap) -> Result<Recognized> {
     let codes = qr_codes(b);
+    if !codes.is_empty() {
+        return Ok(Recognized { lines: Vec::new(), codes, language: String::new() });
+    }
     let (lines, language) = ocr(b)?;
     Ok(Recognized { lines, codes, language })
 }

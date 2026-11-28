@@ -1,5 +1,5 @@
-//! Launch at login, through the per-user Run key. Only changed when the user
-//! ticks the tray menu item.
+//! Launch at login: per-user Run key on Windows, XDG autostart entry on Linux.
+//! Only changed when the user ticks the tray menu item or chooses it in setup.
 
 #[cfg(windows)]
 mod imp {
@@ -37,7 +37,40 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use anyhow::{Context as _, Result};
+    use std::path::PathBuf;
+
+    fn entry_path() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("autostart").join("sukurin.desktop"))
+    }
+
+    pub fn is_enabled() -> bool {
+        entry_path().is_some_and(|p| p.exists())
+    }
+
+    pub fn set(enabled: bool) -> Result<()> {
+        let path = entry_path().context("no XDG config directory")?;
+        if enabled {
+            let exe = std::env::current_exe().context("locating sukurin binary")?;
+            let dir = path.parent().context("autostart directory")?;
+            std::fs::create_dir_all(dir)?;
+            let contents = format!(
+                "[Desktop Entry]\nType=Application\nName=Sukurin\nComment=Capture, inspect, measure and annotate screenshots\nExec=\"{}\"\nIcon=sukurin\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            );
+            std::fs::write(&path, contents)?;
+        } else if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn is_enabled() -> bool {
         false

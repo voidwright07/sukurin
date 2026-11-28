@@ -128,10 +128,19 @@ pub fn copy_image_and_text(b: &Bitmap, text: &str) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn copy_image_and_text(b: &Bitmap, text: &str) -> Result<()> {
-    let mut c = arboard::Clipboard::new()?;
-    c.set_image(arboard::ImageData { width: b.width() as usize, height: b.height() as usize, bytes: b.to_rgba().into() })?;
-    let _ = text;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        crate::app::copy_bitmap_sync(b.clone())?;
+        let _ = text;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut c = arboard::Clipboard::new()?;
+        c.set_image(arboard::ImageData { width: b.width() as usize, height: b.height() as usize, bytes: b.to_rgba().into() })?;
+        let _ = text;
+        Ok(())
+    }
 }
 
 /// Where "Send to AI" opens. `SUKURIN_AI_URL` overrides the chosen chat.
