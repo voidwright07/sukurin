@@ -987,11 +987,23 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
     let center_y = region.y + region.h as i32 / 2;
     let release_x = display.rect.x + release_cursor.x;
     let release_y = display.rect.y + release_cursor.y;
+    let region_in_display = region.translate(-display.rect.x, -display.rect.y);
+    let dw = display.rect.w.max(1) as f64;
+    let dh = display.rect.h.max(1) as f64;
     let target = scroll::Target {
         center_x,
         center_y,
         delta_logical_x: (center_x - release_x) as f64 / s as f64,
         delta_logical_y: (center_y - release_y) as f64 / s as f64,
+        display_size: (display.rect.w, display.rect.h),
+        logical_display_size: (dw / s as f64, dh / s as f64),
+        region_in_display,
+        rel_rect: (
+            region_in_display.x as f64 / dw,
+            region_in_display.y as f64 / dh,
+            region_in_display.w as f64 / dw,
+            region_in_display.h as f64 / dh,
+        ),
     };
     cx.global_mut::<Sukurin>().scrolling = Some(Scrolling {
         hud_window,
@@ -1022,6 +1034,41 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
             })
             .await;
         let auto_scroll = driver.can_auto_scroll();
+        #[cfg(target_os = "linux")]
+        let use_pipewire = driver.has_pipewire_frames();
+        #[cfg(not(target_os = "linux"))]
+        let use_pipewire = false;
+
+        // When PipeWire is active, seed the stitcher with the first live
+        // PipeWire frame so every stitched frame shares the stream's exact
+        // native resolution (even on mixed-DPI multi-monitor setups).
+        #[cfg(target_os = "linux")]
+        if use_pipewire {
+            let (d, seed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let seed = driver.grab_pipewire_region(None, Duration::from_millis(100));
+                    (driver, seed)
+                })
+                .await;
+            driver = d;
+            if let Ok(seed_bitmap) = seed {
+                let _ = cx.update(|cx| {
+                    if let Some(session) = cx.global_mut::<Sukurin>().scrolling.as_mut() {
+                        let mut fresh = Stitcher::new();
+                        fresh.push(&seed_bitmap);
+                        let (h_px, f_cnt) = (fresh.height(), fresh.frames());
+                        session.stitcher = fresh;
+                        session.unchanged = 0;
+                        session.hud.update(cx, |h, _| {
+                            h.height_px = h_px;
+                            h.frames = f_cnt;
+                        });
+                    }
+                });
+            }
+        }
+
         let _ = cx.update(|cx| {
             hud.update(cx, |h, cx| {
                 h.auto_scroll = auto_scroll;
@@ -1060,6 +1107,10 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
                 cx.background_executor().timer(SETTLE).await;
                 continue;
             }
+
+            #[cfg(target_os = "linux")]
+            let pw_seq_before = if use_pipewire { Some(driver.pipewire_seq()) } else { None };
+
             if auto_scroll {
                 driver = cx
                     .background_executor()
@@ -1071,7 +1122,49 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
             }
 
             #[cfg(target_os = "linux")]
-            let frame = if wayland {
+            let frame = if use_pipewire {
+                cx.background_executor().timer(SETTLE).await;
+                let still_running = cx.update(|cx| {
+                    cx.global::<Sukurin>().scrolling.as_ref().is_some_and(|s| s.end.is_none())
+                });
+                if !still_running {
+                    None
+                } else {
+                    let (d, mut grabbed) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let first = driver.grab_pipewire_region(pw_seq_before, Duration::from_millis(120));
+                            (driver, Some(first))
+                        })
+                        .await;
+                    driver = d;
+                    for _ in 0..STABLE_TRIES {
+                        let Some(Ok(prev)) = &grabbed else { break };
+                        cx.background_executor().timer(STABLE_GAP).await;
+                        let still = cx.update(|cx| {
+                            cx.global::<Sukurin>().scrolling.as_ref().is_some_and(|s| s.end.is_none())
+                        });
+                        if !still {
+                            grabbed = None;
+                            break;
+                        }
+                        let (d, next) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let frame = driver.grab_pipewire_region(None, Duration::from_millis(50));
+                                (driver, Some(frame))
+                            })
+                            .await;
+                        driver = d;
+                        let settled = matches!(&next, Some(Ok(b)) if b == prev);
+                        grabbed = next;
+                        if settled {
+                            break;
+                        }
+                    }
+                    grabbed
+                }
+            } else if wayland {
                 let wait = if auto_scroll { WAYLAND_SETTLE } else { WAYLAND_MANUAL_POLL };
                 cx.background_executor().timer(wait).await;
                 let still_running = cx.update(|cx| {
@@ -1104,7 +1197,7 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
 
             #[cfg(not(target_os = "linux"))]
             let frame = {
-                let _ = (display, region);
+                let _ = (display, region, use_pipewire);
                 cx.background_executor().timer(SETTLE).await;
                 let mut frame = cx.update(grab_scroll_region);
                 for _ in 0..STABLE_TRIES {
@@ -1121,7 +1214,7 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
             };
 
             #[cfg(target_os = "linux")]
-            let end_after = if wayland { WAYLAND_END_AFTER } else { END_AFTER };
+            let end_after = if wayland && !use_pipewire { WAYLAND_END_AFTER } else { END_AFTER };
             #[cfg(not(target_os = "linux"))]
             let end_after = END_AFTER;
 

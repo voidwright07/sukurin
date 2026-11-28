@@ -25,6 +25,10 @@ pub struct Settings {
     /// repeating the permission prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_desktop_token: Option<String>,
+    /// Persisted Wayland combined RemoteDesktop + ScreenCast restore token for
+    /// flash-free PipeWire scrolling capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screencast_scroll_token: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,11 +193,13 @@ mod tests {
             auto_save: true,
             ai_chat: AiChat::Gemini,
             remote_desktop_token: Some("tok-123".into()),
+            screencast_scroll_token: Some("sc-456".into()),
             ..Default::default()
         };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
         assert_eq!(back, chosen);
         assert_eq!(s.remote_desktop_token, None);
+        assert_eq!(s.screencast_scroll_token, None);
     }
 
     #[test]

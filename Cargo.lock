@@ -7409,7 +7409,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sukurin-annotate"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "sukurin-core",
  "tiny-skia",
@@ -7418,7 +7418,7 @@ dependencies = [
 
 [[package]]
 name = "sukurin-app"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7431,6 +7431,7 @@ dependencies = [
  "gtk",
  "image",
  "log",
+ "pipewire",
  "raw-window-handle",
  "rqrr",
  "serde",
@@ -7452,11 +7453,11 @@ dependencies = [
 
 [[package]]
 name = "sukurin-core"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "sukurin-editor"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -7470,7 +7471,7 @@ dependencies = [
 
 [[package]]
 name = "sukurin-library"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -7485,7 +7486,7 @@ dependencies = [
 
 [[package]]
 name = "sukurin-ui"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "gpui-kit",

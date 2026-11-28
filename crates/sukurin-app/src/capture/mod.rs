@@ -10,6 +10,8 @@ mod win_windows;
 #[cfg(target_os = "linux")]
 mod display_config;
 #[cfg(target_os = "linux")]
+pub mod pipewire_stream;
+#[cfg(target_os = "linux")]
 pub mod portal;
 
 use anyhow::{Result, anyhow};

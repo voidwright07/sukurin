@@ -1,9 +1,10 @@
 //! Scrolling capture: the HUD shown beside the region while frames are being
-//! stitched, and the synthetic wheel input that drives the page on Windows,
-//! X11 (XTest), and Wayland (RemoteDesktop portal with manual fallback).
+//! stitched, and the synthetic wheel input (plus optional flash-free PipeWire
+//! frame stream on Wayland) that drives the page on Windows, X11, and Wayland.
 
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+use sukurin_core::RectPx;
 use sukurin_ui::icons::{Icon, icon};
 use sukurin_ui::theme::{DARK as T, MONO_FONT, UI_FONT};
 use sukurin_ui::widgets::kbd;
@@ -32,7 +33,7 @@ pub struct ScrollHud {
     /// own scroll wheel, e.g. when a Wayland compositor declines RemoteDesktop).
     pub auto_scroll: bool,
     /// Optional short status line shown while initializing (e.g. waiting for a
-    /// Wayland RemoteDesktop dialog).
+    /// Wayland portal dialog).
     pub status: Option<SharedString>,
     started: Instant,
     focus: FocusHandle,
@@ -204,8 +205,9 @@ impl Render for ScrollHud {
     }
 }
 
-/// Platform synthetic scroll session. Owns any X11 connection or Wayland
-/// RemoteDesktop portal session for the duration of one scrolling capture.
+/// Platform synthetic scroll session. Owns any X11 connection, Wayland
+/// RemoteDesktop portal session, or flash-free PipeWire ScreenCast stream for
+/// the duration of one scrolling capture.
 pub struct Driver {
     #[cfg(target_os = "linux")]
     backend: LinuxBackend,
@@ -216,14 +218,27 @@ enum LinuxBackend {
     X11 {
         conn: xcb::Connection,
     },
-    Wayland {
+    /// Combined RemoteDesktop + ScreenCast PipeWire session: flash-free,
+    /// microsecond shared-memory frames, hidden cursor, and exact pointer
+    /// placement.
+    WaylandPipeWire {
+        proxy: ashpd::desktop::remote_desktop::RemoteDesktop,
+        session: ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>,
+        stream: crate::capture::pipewire_stream::PipeWireStream,
+        can_scroll: bool,
+        display_size: (u32, u32),
+        region_in_display: RectPx,
+        rel_rect: (f64, f64, f64, f64),
+    },
+    /// Pointer-only RemoteDesktop fallback when ScreenCast/PipeWire is unavailable.
+    WaylandPortal {
         proxy: ashpd::desktop::remote_desktop::RemoteDesktop,
         session: ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>,
     },
     Manual,
 }
 
-/// Target cursor placement when a scrolling session starts.
+/// Target cursor and region geometry when a scrolling session starts.
 #[derive(Clone, Copy)]
 pub struct Target {
     /// Center of the selected scrolling region, in virtual-desktop physical pixels.
@@ -232,19 +247,31 @@ pub struct Target {
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     pub center_y: i32,
     /// Relative logical offset from where the mouse was released in the overlay
-    /// to the center of the scrolling region (used on Wayland where absolute
-    /// cursor positioning without a screencast stream is unavailable).
+    /// to the center of the scrolling region (pointer-only Wayland fallback).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub delta_logical_x: f64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub delta_logical_y: f64,
+    /// Display size in the overlay frame's pixels.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub display_size: (u32, u32),
+    /// Logical display size (points).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub logical_display_size: (f64, f64),
+    /// Region rectangle relative to `display`'s origin, in overlay frame pixels.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub region_in_display: RectPx,
+    /// Normalized `(x, y, w, h)` of the scrolling region within `display` (`[0, 1]`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub rel_rect: (f64, f64, f64, f64),
 }
 
 impl Driver {
     /// Opens a scroll driver and moves the pointer into `target`.
-    /// On Linux Wayland this requests a persisted `RemoteDesktop` pointer
-    /// session (attaching the dialog to `handles` on the first run) and falls
-    /// back cleanly to manual scrolling if the compositor declines or lacks it.
+    /// On Linux Wayland this prefers a combined `RemoteDesktop` + `ScreenCast`
+    /// PipeWire session (flash-free, hidden cursor, exact pointer warp), falls
+    /// back to pointer-only `RemoteDesktop` if PipeWire/ScreenCast is
+    /// unavailable, and finally falls back cleanly to manual scrolling.
     pub async fn start(
         target: Target,
         #[cfg(target_os = "linux")] handles: Option<crate::capture::portal::RawHandles>,
@@ -257,11 +284,21 @@ impl Driver {
         #[cfg(target_os = "linux")]
         {
             if crate::capture::wayland() {
-                match start_wayland_driver(target, handles).await {
+                match start_wayland_pipewire(target, handles).await {
                     Ok(backend) => Self { backend },
-                    Err(e) => {
-                        log::warn!("Wayland auto-scroll unavailable ({e:#}); falling back to manual scrolling");
+                    Err(WaylandStartErr::Cancelled) => {
+                        log::info!("Wayland RemoteDesktop+ScreenCast prompt cancelled; using manual scrolling");
                         Self { backend: LinuxBackend::Manual }
+                    }
+                    Err(WaylandStartErr::Unavailable(e)) => {
+                        log::warn!("Wayland PipeWire scrolling unavailable ({e:#}); trying pointer-only RemoteDesktop");
+                        match start_wayland_pointer_only(target, handles).await {
+                            Ok(backend) => Self { backend },
+                            Err(e2) => {
+                                log::warn!("Wayland auto-scroll unavailable ({e2:#}); falling back to manual scrolling");
+                                Self { backend: LinuxBackend::Manual }
+                            }
+                        }
                     }
                 }
             } else {
@@ -288,12 +325,50 @@ impl Driver {
         }
         #[cfg(target_os = "linux")]
         {
-            !matches!(self.backend, LinuxBackend::Manual)
+            match &self.backend {
+                LinuxBackend::X11 { .. } | LinuxBackend::WaylandPortal { .. } => true,
+                LinuxBackend::WaylandPipeWire { can_scroll, .. } => *can_scroll,
+                LinuxBackend::Manual => false,
+            }
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
+    }
+
+    /// Whether this driver supplies live flash-free frames directly from PipeWire.
+    #[cfg(target_os = "linux")]
+    pub fn has_pipewire_frames(&self) -> bool {
+        matches!(self.backend, LinuxBackend::WaylandPipeWire { .. })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pipewire_seq(&self) -> u64 {
+        match &self.backend {
+            LinuxBackend::WaylandPipeWire { stream, .. } => stream.seq(),
+            _ => 0,
+        }
+    }
+
+    /// Reads the latest (or next after `after_seq`) frame from the active
+    /// PipeWire stream and crops it to the selected scrolling region.
+    #[cfg(target_os = "linux")]
+    pub fn grab_pipewire_region(
+        &self,
+        after_seq: Option<u64>,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<sukurin_core::Bitmap> {
+        use anyhow::{Context as _, anyhow};
+        let LinuxBackend::WaylandPipeWire { stream, display_size, region_in_display, rel_rect, .. } = &self.backend else {
+            return Err(anyhow!("PipeWire stream is not active"));
+        };
+        let frame = match after_seq {
+            Some(seq) => stream.wait_frame_after(seq, timeout)?,
+            None => stream.latest()?,
+        };
+        let crop = map_region_to_frame(frame.bounds(), *display_size, *region_in_display, *rel_rect);
+        frame.crop(crop).context("scroll region outside PipeWire frame")
     }
 
     /// Scrolls whatever is under the cursor down by `notches` wheel notches.
@@ -344,28 +419,65 @@ impl Driver {
                     log::warn!("XTest scroll flush failed: {e}");
                 }
             }
-            LinuxBackend::Wayland { proxy, session } => {
+            LinuxBackend::WaylandPipeWire { proxy, session, can_scroll: true, .. }
+            | LinuxBackend::WaylandPortal { proxy, session } => {
                 use ashpd::desktop::remote_desktop::Axis;
                 // In Wayland / xdg-desktop-portal, positive vertical steps scroll down.
                 if let Err(e) = proxy.notify_pointer_axis_discrete(session, Axis::Vertical, notches, Default::default()).await {
                     log::warn!("Wayland RemoteDesktop scroll failed: {e}");
                 }
             }
-            LinuxBackend::Manual => {}
+            LinuxBackend::WaylandPipeWire { can_scroll: false, .. } | LinuxBackend::Manual => {}
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = notches;
     }
 
-    /// Cleanly tears down any active desktop session (such as RemoteDesktop on Wayland).
+    /// Cleanly tears down any active PipeWire thread and portal session.
     pub async fn close(self) {
         #[cfg(target_os = "linux")]
-        if let LinuxBackend::Wayland { session, .. } = self.backend
-            && let Err(e) = session.close().await
-        {
-            log::debug!("closing RemoteDesktop session: {e}");
+        match self.backend {
+            LinuxBackend::WaylandPipeWire { session, stream, .. } => {
+                stream.close();
+                if let Err(e) = session.close().await {
+                    log::debug!("closing combined RemoteDesktop+ScreenCast session: {e}");
+                }
+            }
+            LinuxBackend::WaylandPortal { session, .. } => {
+                if let Err(e) = session.close().await {
+                    log::debug!("closing RemoteDesktop session: {e}");
+                }
+            }
+            LinuxBackend::X11 { .. } | LinuxBackend::Manual => {}
         }
     }
+}
+
+/// Maps the selected scrolling region from the overlay's display pixel space
+/// into a PipeWire stream frame of size `frame_bounds`. Keeps exact pixels when
+/// dimensions match, and scales proportionally when GNOME's screenshot stage
+/// scale differs from the monitor's native PipeWire stream size.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn map_region_to_frame(
+    frame_bounds: RectPx,
+    display_size: (u32, u32),
+    region_in_display: RectPx,
+    rel_rect: (f64, f64, f64, f64),
+) -> RectPx {
+    if (frame_bounds.w, frame_bounds.h) == display_size
+        && let Some(exact) = region_in_display.intersect(&frame_bounds)
+    {
+        return exact;
+    }
+    let fw = frame_bounds.w as f64;
+    let fh = frame_bounds.h as f64;
+    let x = (rel_rect.0 * fw).round().clamp(0.0, (frame_bounds.w.saturating_sub(1)) as f64) as i32;
+    let y = (rel_rect.1 * fh).round().clamp(0.0, (frame_bounds.h.saturating_sub(1)) as f64) as i32;
+    let max_w = frame_bounds.w.saturating_sub(x as u32).max(1);
+    let max_h = frame_bounds.h.saturating_sub(y as u32).max(1);
+    let w = ((rel_rect.2 * fw).round() as u32).clamp(1, max_w);
+    let h = ((rel_rect.3 * fh).round() as u32).clamp(1, max_h);
+    RectPx::new(x, y, w, h)
 }
 
 #[cfg(windows)]
@@ -401,7 +513,176 @@ fn start_x11_driver(target: Target) -> anyhow::Result<LinuxBackend> {
 }
 
 #[cfg(target_os = "linux")]
-async fn start_wayland_driver(
+enum WaylandStartErr {
+    Cancelled,
+    Unavailable(anyhow::Error),
+}
+
+#[cfg(target_os = "linux")]
+fn pick_stream<'a>(
+    streams: &'a [ashpd::desktop::screencast::Stream],
+    logical_display_size: (f64, f64),
+) -> Option<&'a ashpd::desktop::screencast::Stream> {
+    if streams.len() <= 1 {
+        return streams.first();
+    }
+    streams
+        .iter()
+        .min_by(|a, b| {
+            let err = |s: &ashpd::desktop::screencast::Stream| match s.size() {
+                Some((w, h)) => (w as f64 - logical_display_size.0).abs() + (h as f64 - logical_display_size.1).abs(),
+                None => f64::INFINITY,
+            };
+            err(a).total_cmp(&err(b))
+        })
+        .or_else(|| streams.first())
+}
+
+#[cfg(target_os = "linux")]
+async fn start_wayland_pipewire(
+    target: Target,
+    handles: Option<crate::capture::portal::RawHandles>,
+) -> Result<LinuxBackend, WaylandStartErr> {
+    use anyhow::{Context as _, anyhow};
+    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+    use ashpd::enumflags2::BitFlags;
+
+    let remote = RemoteDesktop::new()
+        .await
+        .context("org.freedesktop.portal.RemoteDesktop")
+        .map_err(WaylandStartErr::Unavailable)?;
+    let screencast = Screencast::new()
+        .await
+        .context("org.freedesktop.portal.ScreenCast")
+        .map_err(WaylandStartErr::Unavailable)?;
+    let session = remote
+        .create_session(Default::default())
+        .await
+        .context("create combined RemoteDesktop+ScreenCast session")
+        .map_err(WaylandStartErr::Unavailable)?;
+
+    let saved_token = crate::settings::Settings::load().screencast_scroll_token;
+    let mut dev_opts = SelectDevicesOptions::default()
+        .set_devices(BitFlags::from(DeviceType::Pointer))
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
+    if let Some(token) = saved_token.as_deref() {
+        dev_opts = dev_opts.set_restore_token(token);
+    }
+    remote
+        .select_devices(&session, dev_opts)
+        .await
+        .context("select RemoteDesktop pointer")
+        .and_then(|r| r.response().context("RemoteDesktop SelectDevices rejected"))
+        .map_err(WaylandStartErr::Unavailable)?;
+
+    let mut src_opts = SelectSourcesOptions::default()
+        .set_sources(BitFlags::from(SourceType::Monitor))
+        .set_multiple(false)
+        .set_cursor_mode(CursorMode::Hidden)
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
+    if let Some(token) = saved_token.as_deref() {
+        src_opts = src_opts.set_restore_token(token);
+    }
+    if let Err(e) = screencast
+        .select_sources(&session, src_opts)
+        .await
+        .context("select ScreenCast monitor")
+        .and_then(|r| r.response().context("ScreenCast SelectSources rejected"))
+    {
+        let _ = session.close().await;
+        return Err(WaylandStartErr::Unavailable(e));
+    }
+
+    let identifier = handles.and_then(crate::capture::portal::RawHandles::into_identifier);
+    let req = match remote.start(&session, identifier.as_ref(), Default::default()).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(WaylandStartErr::Unavailable(anyhow!("start combined session: {e}")));
+        }
+    };
+    let selected = match req.response() {
+        Ok(s) => s,
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+            let _ = session.close().await;
+            return Err(WaylandStartErr::Cancelled);
+        }
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(WaylandStartErr::Unavailable(anyhow!("combined session response: {e}")));
+        }
+    };
+
+    if let Some(new_token) = selected.restore_token() {
+        let mut settings = crate::settings::Settings::load();
+        if settings.screencast_scroll_token.as_deref() != Some(new_token) {
+            settings.screencast_scroll_token = Some(new_token.to_string());
+            if let Err(e) = settings.save() {
+                log::warn!("could not save ScreenCast+RemoteDesktop restore token: {e:#}");
+            }
+        }
+    }
+
+    let Some(pw_info) = pick_stream(selected.streams(), target.logical_display_size) else {
+        let _ = session.close().await;
+        return Err(WaylandStartErr::Unavailable(anyhow!("ScreenCast returned no monitor stream")));
+    };
+    let node_id = pw_info.pipe_wire_node_id();
+    let stream_logical = pw_info
+        .size()
+        .map(|(w, h)| (w.max(1) as f64, h.max(1) as f64))
+        .unwrap_or(target.logical_display_size);
+
+    let fd = match screencast.open_pipe_wire_remote(&session, Default::default()).await {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(WaylandStartErr::Unavailable(anyhow!("open PipeWire remote: {e}")));
+        }
+    };
+
+    let stream = match crate::capture::pipewire_stream::PipeWireStream::connect(
+        fd,
+        node_id,
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(WaylandStartErr::Unavailable(e));
+        }
+    };
+
+    let can_scroll = selected.devices().contains(DeviceType::Pointer);
+    if can_scroll {
+        let abs_x = (target.rel_rect.0 + target.rel_rect.2 * 0.5) * stream_logical.0;
+        let abs_y = (target.rel_rect.1 + target.rel_rect.3 * 0.5) * stream_logical.1;
+        if let Err(e) = remote
+            .notify_pointer_motion_absolute(&session, node_id, abs_x, abs_y, Default::default())
+            .await
+        {
+            log::debug!("notify_pointer_motion_absolute failed ({e}); keeping pointer as-is");
+        }
+    }
+
+    log::info!(
+        "Wayland flash-free PipeWire scrolling active (node {node_id}, auto_scroll {can_scroll})"
+    );
+    Ok(LinuxBackend::WaylandPipeWire {
+        proxy: remote,
+        session,
+        stream,
+        can_scroll,
+        display_size: target.display_size,
+        region_in_display: target.region_in_display,
+        rel_rect: target.rel_rect,
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn start_wayland_pointer_only(
     target: Target,
     handles: Option<crate::capture::portal::RawHandles>,
 ) -> anyhow::Result<LinuxBackend> {
@@ -457,6 +738,29 @@ async fn start_wayland_driver(
             log::debug!("could not nudge pointer to region center: {e}");
         }
     }
-    log::info!("Wayland RemoteDesktop auto-scroll active");
-    Ok(LinuxBackend::Wayland { proxy, session })
+    log::info!("Wayland RemoteDesktop auto-scroll active (portal screenshot fallback)");
+    Ok(LinuxBackend::WaylandPortal { proxy, session })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RectPx, map_region_to_frame};
+
+    #[test]
+    fn map_region_keeps_exact_rect_when_stream_matches_display() {
+        let r = RectPx::new(100, 200, 600, 800);
+        let rel = (100. / 2560., 200. / 1440., 600. / 2560., 800. / 1440.);
+        let mapped = map_region_to_frame(RectPx::new(0, 0, 2560, 1440), (2560, 1440), r, rel);
+        assert_eq!(mapped, r);
+    }
+
+    #[test]
+    fn map_region_scales_proportionally_when_pipewire_differs_from_stage_scale() {
+        // E.g. 1920x1080 monitor upscaled to 3840x2160 in GNOME's portal screenshot,
+        // while PipeWire streams native 1920x1080 pixels.
+        let r = RectPx::new(200, 400, 1000, 1200);
+        let rel = (200. / 3840., 400. / 2160., 1000. / 3840., 1200. / 2160.);
+        let mapped = map_region_to_frame(RectPx::new(0, 0, 1920, 1080), (3840, 2160), r, rel);
+        assert_eq!(mapped, RectPx::new(100, 200, 500, 600));
+    }
 }
