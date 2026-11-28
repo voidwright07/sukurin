@@ -1060,7 +1060,8 @@ fn start_scrolling(first: Shot, display: Display, release_cursor: sukurin_core::
                         let (h_px, f_cnt) = (fresh.height(), fresh.frames());
                         session.stitcher = fresh;
                         session.unchanged = 0;
-                        session.hud.update(cx, |h, _| {
+                        let hud = session.hud.clone();
+                        hud.update(cx, |h, _| {
                             h.height_px = h_px;
                             h.frames = f_cnt;
                         });
